@@ -1,6 +1,6 @@
 import type { CredentialsProvider } from "@ydbjs/auth"
 import type { Driver as YdbSdkDriver } from "@ydbjs/core"
-import type { QueryClient } from "@ydbjs/query"
+import type * as YdbQueryApi from "@ydbjs/api/query"
 import type { ObjectLiteral } from "../../common/ObjectLiteral"
 import type { DataSource } from "../../data-source"
 import { DriverPackageNotInstalledError } from "../../error/DriverPackageNotInstalledError"
@@ -30,6 +30,8 @@ import type { YdbDataSourceOptions } from "./YdbDataSourceOptions"
 import { YdbNotImplementedError } from "./YdbNotImplementedError"
 import { isYdbValue, type YdbValueModules } from "./YdbParameters"
 import { YdbQueryRunner } from "./YdbQueryRunner"
+import { YdbSessionPool } from "./YdbSessionPool"
+import { encodeYdbSpecial } from "./YdbValueCodec"
 
 /**
  * Organizes communication with YDB.
@@ -95,6 +97,10 @@ export class YdbDriver implements Driver {
         timestamp: "Timestamp",
         timestamptz: "Timestamp",
         interval: "Interval",
+        date32: "Date32",
+        datetime64: "Datetime64",
+        timestamp64: "Timestamp64",
+        interval64: "Interval64",
     }
 
     // -------------------------------------------------------------------------
@@ -109,7 +115,10 @@ export class YdbDriver implements Driver {
     /**
      * Isolation levels supported by this driver.
      */
-    supportedIsolationLevels: IsolationLevel[] = []
+    supportedIsolationLevels: IsolationLevel[] = [
+        "SERIALIZABLE",
+        "REPEATABLE READ",
+    ]
 
     /**
      * DataSource used by the driver.
@@ -126,9 +135,9 @@ export class YdbDriver implements Driver {
     ydbCore: any
 
     /**
-     * `@ydbjs/query` module.
+     * Query Service API definitions.
      */
-    ydbQuery: any
+    ydbQuery: typeof YdbQueryApi
 
     /**
      * `@ydbjs/value` modules used to build query parameters.
@@ -151,9 +160,13 @@ export class YdbDriver implements Driver {
     ydb?: YdbSdkDriver
 
     /**
-     * Query client of the YDB SDK. Set while the data source is connected.
+     * Driver-owned session pool. Set while the data source is connected.
      */
-    client?: QueryClient
+    client?: YdbSessionPool
+
+    ydbValueApi: any
+
+    ydbStatus: any
 
     /**
      * Database path, e.g. "/local".
@@ -182,13 +195,12 @@ export class YdbDriver implements Driver {
     /**
      * Represent transaction support by this driver
      */
-    transactionSupport = "none" as const
+    transactionSupport = "simple" as const
 
     /**
      * Gets list of supported column data types by a driver.
      *
-     * Decimal, Interval and the wide date types (Date32, Datetime64, Timestamp64, Interval64)
-     * are not supported yet: the YDB SDK cannot encode or decode them.
+     * Types unsupported by the SDK are encoded and decoded by this driver.
      *
      * @see https://ydb.tech/docs/en/yql/reference/types/primitive
      */
@@ -212,6 +224,12 @@ export class YdbDriver implements Driver {
         "Date",
         "Datetime",
         "Timestamp",
+        "Decimal",
+        "Interval",
+        "Date32",
+        "Datetime64",
+        "Timestamp64",
+        "Interval64",
     ]
 
     /**
@@ -238,12 +256,12 @@ export class YdbDriver implements Driver {
     /**
      * Gets list of column data types that support precision by a driver.
      */
-    withPrecisionColumnTypes: ColumnType[] = []
+    withPrecisionColumnTypes: ColumnType[] = ["Decimal"]
 
     /**
      * Gets list of column data types that supports scale by a driver.
      */
-    withScaleColumnTypes: ColumnType[] = []
+    withScaleColumnTypes: ColumnType[] = ["Decimal"]
 
     /**
      * ORM has special columns and we need to know what database column types should be for those columns.
@@ -284,7 +302,9 @@ export class YdbDriver implements Driver {
      * Default values of length, precision and scale depends on column data type.
      * Used in the cases when length/precision/scale is not specified by user.
      */
-    dataTypeDefaults: DataTypeDefaults = {}
+    dataTypeDefaults: DataTypeDefaults = {
+        Decimal: { precision: 22, scale: 9 },
+    }
 
     cteCapabilities: CteCapabilities = {
         enabled: false,
@@ -336,9 +356,13 @@ export class YdbDriver implements Driver {
         }
 
         this.ydb = ydb
-        this.client = this.ydbQuery.query(ydb, {
-            poolOptions: this.options.poolOptions,
-        })
+        try {
+            this.client = new YdbSessionPool(this)
+        } catch (error) {
+            this.ydb = undefined
+            ydb.close()
+            throw error
+        }
         this.database = ydb.database
     }
 
@@ -355,11 +379,11 @@ export class YdbDriver implements Driver {
     async disconnect(): Promise<void> {
         const { ydb, client } = this
         this.client = undefined
-        this.ydb = undefined
 
         try {
-            await client?.[Symbol.asyncDispose]()
+            await client?.close()
         } finally {
+            this.ydb = undefined
             ydb?.close()
         }
     }
@@ -402,16 +426,41 @@ export class YdbDriver implements Driver {
             Object.hasOwn(parameters, key) &&
             (parameters[key] === null || parameters[key] === undefined)
 
+        // SET assignments must remain `column = NULL`, not `column IS NULL`.
+        // Track nested SQL scopes while ignoring quoted identifiers and literals.
+        const isAssignment = (offset: number) => {
+            const scopes = [false]
+            const tokens = sql
+                .slice(0, offset)
+                .matchAll(
+                    /'(?:\\.|''|[^'])*'|"(?:\\.|""|[^"])*"|`(?:``|[^`])*`|--[^\n]*|\/\*[\s\S]*?\*\/|\b(?:SET|WHERE|HAVING|ON)\b|[();]/gi,
+                )
+            for (const [token] of tokens) {
+                if (token === "(") scopes.push(false)
+                else if (token === ")" && scopes.length > 1) scopes.pop()
+                else if (token === ";") scopes.splice(0, scopes.length, false)
+                else if (token.toUpperCase() === "SET")
+                    scopes[scopes.length - 1] = true
+                else if (/^(WHERE|HAVING|ON)$/i.test(token))
+                    scopes[scopes.length - 1] = false
+            }
+            return scopes[scopes.length - 1]
+        }
+
         sql = sql
             .replaceAll(
                 /\s*(?:!=|<>)\s*:([A-Za-z0-9_.]+)/g,
-                (full, key: string) =>
-                    isNullParameter(key) ? " IS NOT NULL" : full,
+                (full, key: string, offset: number) =>
+                    isNullParameter(key) && !isAssignment(offset)
+                        ? " IS NOT NULL"
+                        : full,
             )
             .replaceAll(
                 /(?<![!<>=])\s*=\s*:([A-Za-z0-9_.]+)/g,
-                (full, key: string) =>
-                    isNullParameter(key) ? " IS NULL" : full,
+                (full, key: string, offset: number) =>
+                    isNullParameter(key) && !isAssignment(offset)
+                        ? " IS NULL"
+                        : full,
             )
 
         const parameterIndexMap = new Map<string, number>()
@@ -687,7 +736,18 @@ export class YdbDriver implements Driver {
 
         if (typeof type !== "string") return ""
 
-        return YdbDriver.typeAliases[type.toLowerCase()] ?? type
+        const normalized = YdbDriver.typeAliases[type.toLowerCase()] ?? type
+        if (normalized === "Decimal") {
+            // Validate metadata even before the first value is persisted.
+            encodeYdbSpecial(
+                "Decimal",
+                "0",
+                this.ydbValueApi,
+                column.precision ?? 22,
+                column.scale ?? 9,
+            )
+        }
+        return normalized
     }
 
     /**
@@ -702,6 +762,20 @@ export class YdbDriver implements Driver {
             return undefined
         }
 
+        const type = this.normalizeType(columnMetadata)
+        if (type === "Decimal" && typeof defaultValue !== "function") {
+            const precision = columnMetadata.precision ?? 22
+            const scale = columnMetadata.scale ?? 9
+            encodeYdbSpecial(
+                type,
+                defaultValue,
+                this.ydbValueApi,
+                precision,
+                scale,
+            )
+            return `Decimal("${String(defaultValue)}",${precision},${scale})`
+        }
+
         if (
             typeof defaultValue === "number" ||
             typeof defaultValue === "boolean"
@@ -714,7 +788,6 @@ export class YdbDriver implements Driver {
         }
 
         // a string literal without a suffix is a byte string in YQL
-        const type = this.normalizeType(columnMetadata)
         const suffix =
             type === "Utf8"
                 ? "u"
@@ -758,7 +831,10 @@ export class YdbDriver implements Driver {
      * @param column
      */
     createFullType(column: TableColumn): string {
-        return column.type
+        const type = this.normalizeType(column)
+        return type === "Decimal"
+            ? `Decimal(${column.precision ?? 22},${column.scale ?? 9})`
+            : type
     }
 
     /**
@@ -869,6 +945,23 @@ export class YdbDriver implements Driver {
         if (isYdbValue(value)) return value
 
         const type = this.normalizeType(column)
+        if (
+            [
+                "Decimal",
+                "Interval",
+                "Date32",
+                "Datetime64",
+                "Timestamp64",
+                "Interval64",
+            ].includes(type)
+        )
+            return encodeYdbSpecial(
+                type,
+                value,
+                this.ydbValueApi,
+                column.precision ?? 22,
+                column.scale ?? 9,
+            )
         switch (type) {
             case "Bool":
                 return new primitive.Bool(
@@ -1041,7 +1134,11 @@ export class YdbDriver implements Driver {
     protected loadDependencies(): void {
         try {
             this.ydbCore = PlatformTools.load("@ydbjs/core")
-            this.ydbQuery = PlatformTools.load("@ydbjs/query")
+            this.ydbQuery = PlatformTools.load("@ydbjs/api/query")
+            this.ydbValueApi = PlatformTools.load("@ydbjs/api/value")
+            this.ydbStatus = PlatformTools.load(
+                "@ydbjs/api/operation",
+            ).StatusIds_StatusCode
             this.ydbValueModules = {
                 value: PlatformTools.load("@ydbjs/value"),
                 primitive: PlatformTools.load("@ydbjs/value/primitive"),
@@ -1052,8 +1149,20 @@ export class YdbDriver implements Driver {
         } catch {
             throw new DriverPackageNotInstalledError(
                 "YDB",
-                "@ydbjs/core @ydbjs/query @ydbjs/value @ydbjs/api @ydbjs/auth @ydbjs/error",
+                "@ydbjs/core @ydbjs/value @ydbjs/api @ydbjs/auth @ydbjs/error",
             )
         }
+    }
+
+    /**
+     * Throws a native YDB error without retrying the operation.
+     *
+     * @param response
+     * @param response.status
+     * @param response.issues
+     */
+    checkStatus(response: { status: number; issues: unknown[] }): void {
+        if (response.status !== this.ydbStatus.SUCCESS)
+            throw new this.ydbError.YDBError(response.status, response.issues)
     }
 }

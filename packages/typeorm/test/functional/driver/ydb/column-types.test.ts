@@ -3,7 +3,6 @@ import { expect } from "chai"
 import { DataSource } from "../../../../src/data-source/DataSource"
 import type { YdbDataSourceOptions } from "../../../../src/driver/ydb/YdbDataSourceOptions"
 import type { YdbDriver } from "../../../../src/driver/ydb/YdbDriver"
-import { DataTypeNotSupportedError } from "../../../../src/error/DataTypeNotSupportedError"
 import { In } from "../../../../src/find-options/operator/In"
 import { IsNull } from "../../../../src/find-options/operator/IsNull"
 import { MoreThan } from "../../../../src/find-options/operator/MoreThan"
@@ -209,11 +208,11 @@ describe("driver > ydb > column types", () => {
         ))
 })
 
-describe("driver > ydb > unsupported column types", () => {
+describe("driver > ydb > decimal metadata", () => {
     const options = setupSingleTestingConnection("ydb", {}) as
         YdbDataSourceOptions | undefined
 
-    it("should reject decimal columns until the driver decodes them", async () => {
+    it("should accept decimal columns", async () => {
         if (!options) return
 
         const dataSource = new DataSource({
@@ -221,9 +220,13 @@ describe("driver > ydb > unsupported column types", () => {
             entities: [YdbDecimal],
         })
 
-        await expect(dataSource.initialize()).to.be.rejectedWith(
-            DataTypeNotSupportedError,
-        )
-        if (dataSource.isInitialized) await dataSource.destroy()
+        try {
+            await dataSource.initialize()
+            expect(dataSource.getMetadata(YdbDecimal).columns[1].type).to.equal(
+                "decimal",
+            )
+        } finally {
+            if (dataSource.isInitialized) await dataSource.destroy()
+        }
     })
 })

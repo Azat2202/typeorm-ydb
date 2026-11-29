@@ -71,7 +71,6 @@ export class PlatformTools {
             "ioredis",
             // YDB
             "@ydbjs/core",
-            "@ydbjs/query",
             "@ydbjs/auth",
             "@ydbjs/auth/access-token",
             "@ydbjs/auth/anonymous",
@@ -83,6 +82,8 @@ export class PlatformTools {
             "@ydbjs/value/primitive",
             "@ydbjs/error",
             "@ydbjs/api/query",
+            "@ydbjs/api/value",
+            "@ydbjs/api/operation",
             "@ydbjs/api/scheme",
             "@ydbjs/api/table",
         ]

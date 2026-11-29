@@ -250,9 +250,6 @@ importers:
       '@ydbjs/error':
         specifier: ^6.0.6
         version: 6.0.6
-      '@ydbjs/query':
-        specifier: ^6.3.0
-        version: 6.3.0
       '@ydbjs/value':
         specifier: ^6.0.8
         version: 6.0.8
@@ -1495,10 +1492,6 @@ packages:
 
   '@ydbjs/error@6.0.6':
     resolution: {integrity: sha512-kYS0f130SyPyOnkieG8LOzslIBqzU9hDFfP/QSetdWTUpBRTEsKtL5U0SzIHgQ3IsNJSOuG5IOxNoDgKvcpYEA==}
-    engines: {node: '>=20.19.0', npm: '>=10'}
-
-  '@ydbjs/query@6.3.0':
-    resolution: {integrity: sha512-c1BPG1FSpzktultJ1QN+ce8y1yK0hWqsPeO5uSI3QvZehEcJgwtljK9ARbxagRwuMLKGLI4T9R3J1+Amy0AUPw==}
     engines: {node: '>=20.19.0', npm: '>=10'}
 
   '@ydbjs/retry@6.3.0':
@@ -5824,21 +5817,6 @@ snapshots:
     dependencies:
       '@bufbuild/protobuf': 2.12.0
       '@ydbjs/api': 6.0.7
-
-  '@ydbjs/query@6.3.0':
-    dependencies:
-      '@bufbuild/protobuf': 2.12.0
-      '@ydbjs/abortable': 6.1.0
-      '@ydbjs/api': 6.0.7
-      '@ydbjs/core': 6.3.1
-      '@ydbjs/debug': 6.0.5
-      '@ydbjs/error': 6.0.6
-      '@ydbjs/retry': 6.3.0
-      '@ydbjs/value': 6.0.8
-      debug: 4.4.3
-      nice-grpc: 2.1.18
-    transitivePeerDependencies:
-      - supports-color
 
   '@ydbjs/retry@6.3.0':
     dependencies:

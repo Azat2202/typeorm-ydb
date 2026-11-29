@@ -1,11 +1,12 @@
 import type { QueryStats } from "@ydbjs/api/query"
 import type { YDBError } from "@ydbjs/error"
-import type { QueryClient } from "@ydbjs/query"
 import type { ObjectLiteral } from "../../common/ObjectLiteral"
 import { NamedPlaceholdersNotSupportedError } from "../../error/NamedPlaceholdersNotSupportedError"
 import { QueryFailedError } from "../../error/QueryFailedError"
 import { QueryRunnerAlreadyReleasedError } from "../../error/QueryRunnerAlreadyReleasedError"
 import { TypeORMError } from "../../error/TypeORMError"
+import { TransactionAlreadyStartedError } from "../../error/TransactionAlreadyStartedError"
+import { TransactionNotStartedError } from "../../error/TransactionNotStartedError"
 import type { ReadStream } from "../../platform/PlatformTools"
 import { BaseQueryRunner } from "../../query-runner/BaseQueryRunner"
 import { QueryResult } from "../../query-runner/QueryResult"
@@ -15,9 +16,13 @@ import type { View } from "../../schema-builder/view/View"
 import { Broadcaster } from "../../subscriber/Broadcaster"
 import { BroadcasterResult } from "../../subscriber/BroadcasterResult"
 import type { ReplicationMode } from "../types/ReplicationMode"
+import type { IsolationLevel } from "../types/IsolationLevel"
+import { validateIsolationLevel } from "../validate-isolation-level"
 import type { YdbDriver } from "./YdbDriver"
 import { YdbNotImplementedError } from "./YdbNotImplementedError"
-import { toYdbValue } from "./YdbParameters"
+import { executeYdbQuery } from "./YdbQueryExecutor"
+import type { YdbSession } from "./YdbSession"
+import type { YdbSessionPool } from "./YdbSessionPool"
 
 /**
  * Runs queries on a YDB database.
@@ -31,6 +36,16 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
      * Database driver used by connection.
      */
     driver: YdbDriver
+
+    private session?: YdbSession
+    private txId?: string
+    private transactionError?: Error
+    private finishing = false
+    private starting?: Promise<void>
+    private ending?: Promise<void>
+    private releasing?: Promise<void>
+    private queryTail: Promise<unknown> = Promise.resolve()
+    private executingSession?: YdbSession
 
     // -------------------------------------------------------------------------
     // Constructor
@@ -52,7 +67,8 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
      * Returns the query client of the driver.
      * Queries outside of a transaction are executed on the session pool of the client.
      */
-    async connect(): Promise<QueryClient> {
+    async connect(): Promise<YdbSessionPool> {
+        if (this.isReleased) throw new QueryRunnerAlreadyReleasedError()
         if (!this.driver.client) {
             throw new TypeORMError(`YDB driver is not connected`)
         }
@@ -65,7 +81,41 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
      * You cannot use query runner methods once its released.
      */
     async release(): Promise<void> {
+        if (this.releasing) return this.releasing
         this.isReleased = true
+        this.releasing = (async () => {
+            // Cancel an in-flight query before waiting for its queue to drain.
+            await this.executingSession?.close()
+            await this.starting?.catch(() => {})
+            await this.ending?.catch(() => {})
+            await this.queryTail
+            const session = this.session
+            if (session) {
+                try {
+                    if (this.txId && session.alive) {
+                        await session.run(async () => {
+                            const response =
+                                await session.client.rollbackTransaction(
+                                    { sessionId: session.id, txId: this.txId },
+                                    { signal: AbortSignal.timeout(5000) },
+                                )
+                            this.driver.checkStatus(response)
+                        })
+                    }
+                } catch (error) {
+                    this.dataSource.logger.log(
+                        "warn",
+                        `YDB rollback during release failed: ${error}`,
+                        this,
+                    )
+                } finally {
+                    await session.close()
+                    this.driver.client?.release(session)
+                }
+            }
+            this.resetTransaction()
+        })()
+        return this.releasing
     }
 
     /**
@@ -84,8 +134,7 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
         if (parameters && !Array.isArray(parameters))
             throw new NamedPlaceholdersNotSupportedError()
 
-        const client = await this.connect()
-        const ydbQuery = this.createYdbQuery(client, query, parameters ?? [])
+        await this.connect()
 
         this.driver.dataSource.logger.logQuery(query, parameters, this)
         await this.broadcaster.broadcast("BeforeQuery", query, parameters)
@@ -94,7 +143,10 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
 
         try {
             const queryStartTime = Date.now()
-            const resultSets: any[][] = await ydbQuery
+            const { resultSets, stats } = await this.executeQuery(
+                query,
+                parameters ?? [],
+            )
             const queryExecutionTime = Date.now() - queryStartTime
 
             // log slow queries if maxQueryExecution time is set
@@ -126,7 +178,7 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
             result.raw =
                 resultSets.length > 1 ? resultSets : (resultSets[0] ?? [])
             result.records = resultSets[0] ?? []
-            result.affected = this.countAffectedRows(ydbQuery.stats())
+            result.affected = this.countAffectedRows(stats)
 
             return useStructuredResult ? result : result.records
         } catch (err) {
@@ -161,16 +213,87 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
         throw new YdbNotImplementedError("clearDatabase")
     }
 
-    async startTransaction(): Promise<void> {
-        throw new YdbNotImplementedError("startTransaction")
+    async startTransaction(isolationLevel?: IsolationLevel): Promise<void> {
+        if (this.isReleased) throw new QueryRunnerAlreadyReleasedError()
+        if (this.isTransactionActive) throw new TransactionAlreadyStartedError()
+        const level =
+            isolationLevel ??
+            this.dataSource.options.isolationLevel ??
+            "SERIALIZABLE"
+        validateIsolationLevel(this.driver.supportedIsolationLevels, level)
+        this.isTransactionActive = true
+        this.transactionError = undefined
+        const start = async () => {
+            try {
+                await this.broadcaster.broadcast("BeforeTransactionStart")
+                const pool = await this.connect()
+                this.session = await pool.acquire()
+                if (this.isReleased) throw new QueryRunnerAlreadyReleasedError()
+                const session = this.session
+                const response = await session.run((signal) =>
+                    session.client.beginTransaction(
+                        {
+                            sessionId: session.id,
+                            txSettings: {
+                                txMode: {
+                                    case:
+                                        level === "REPEATABLE READ"
+                                            ? "snapshotReadWrite"
+                                            : "serializableReadWrite",
+                                    value: {},
+                                },
+                            },
+                        },
+                        { signal },
+                    ),
+                )
+                this.driver.checkStatus(response)
+                if (!response.txMeta?.id)
+                    throw new TypeORMError("YDB: missing transaction id")
+                this.txId = response.txMeta.id
+                this.transactionDepth = 1
+                this.dataSource.logger.logQuery(
+                    "START TRANSACTION",
+                    undefined,
+                    this,
+                )
+            } catch (error) {
+                await this.discardSession()
+                this.resetTransaction()
+                throw error
+            }
+        }
+        this.starting = start()
+        try {
+            await this.starting
+        } finally {
+            this.starting = undefined
+        }
+        if (this.isReleased) throw new QueryRunnerAlreadyReleasedError()
+        // A failure here leaves an active transaction for the caller to roll back.
+        await this.broadcaster.broadcast("AfterTransactionStart")
     }
 
     async commitTransaction(): Promise<void> {
-        throw new YdbNotImplementedError("commitTransaction")
+        this.assertTransaction()
+        this.ending = this.commit()
+        try {
+            await this.ending
+        } finally {
+            this.ending = undefined
+            this.finishing = false
+        }
     }
 
     async rollbackTransaction(): Promise<void> {
-        throw new YdbNotImplementedError("rollbackTransaction")
+        this.assertTransaction()
+        this.ending = this.rollback()
+        try {
+            await this.ending
+        } finally {
+            this.ending = undefined
+            this.finishing = false
+        }
     }
 
     async stream(): Promise<ReadStream> {
@@ -381,34 +504,123 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
      * Creates a YDB query with typed parameters.
      * Null parameters are inlined as `NULL`, because YDB rejects untyped nulls.
      *
-     * @param client
      * @param query
      * @param parameters
      */
-    protected createYdbQuery(
-        client: QueryClient,
-        query: string,
-        parameters: any[],
-    ) {
-        const prefix = this.driver.parametersPrefix
-        const text = query.replaceAll(
-            /\$p(\d+)(?![0-9A-Za-z_])/g,
-            (full, index: string) => {
-                const value = parameters[Number(index)]
-                return value === null || value === undefined ? "NULL" : full
-            },
-        )
+    protected executeQuery(query: string, parameters: any[]) {
+        if (this.finishing)
+            throw new TypeORMError("YDB: transaction is finishing")
+        const execute = async () => {
+            if (this.isReleased) throw new QueryRunnerAlreadyReleasedError()
+            if (this.transactionError) throw this.transactionError
+            if (this.isTransactionActive && !this.txId)
+                throw new TypeORMError(
+                    "YDB: transaction has not finished starting",
+                )
+            const pool = await this.connect()
+            const session = this.session ?? (await pool.acquire())
+            try {
+                if (this.isReleased) throw new QueryRunnerAlreadyReleasedError()
+                this.executingSession = session
+                return await executeYdbQuery(
+                    this.driver,
+                    session,
+                    query,
+                    parameters,
+                    this.txId,
+                )
+            } catch (error) {
+                if (this.isTransactionActive)
+                    this.transactionError =
+                        error instanceof Error
+                            ? error
+                            : new TypeORMError(String(error))
+                throw error
+            } finally {
+                this.executingSession = undefined
+                if (session !== this.session) pool.release(session)
+            }
+        }
+        const result = this.queryTail.then(execute)
+        this.queryTail = result.catch(() => {})
+        return result
+    }
 
-        const ydbQuery = client(text).withStats(this.driver.ydbStatsMode.BASIC)
-        parameters.forEach((value, index) => {
-            if (value === null || value === undefined) return
-            ydbQuery.parameter(
-                prefix.slice(1) + index,
-                toYdbValue(value, this.driver.ydbValueModules),
+    private assertTransaction(): void {
+        if (this.isReleased) throw new QueryRunnerAlreadyReleasedError()
+        if (!this.isTransactionActive || !this.txId || !this.session)
+            throw new TransactionNotStartedError()
+        if (this.finishing || this.ending)
+            throw new TypeORMError("YDB: transaction is finishing")
+    }
+
+    private async commit(): Promise<void> {
+        await this.broadcaster.broadcast("BeforeTransactionCommit")
+        this.finishing = true
+        const session = this.session!
+        try {
+            await this.queryTail
+            if (this.transactionError) throw this.transactionError
+            const response = await session.run((signal) =>
+                session.client.commitTransaction(
+                    { sessionId: session.id, txId: this.txId },
+                    { signal },
+                ),
             )
-        })
+            this.driver.checkStatus(response)
+        } catch (error) {
+            this.transactionError =
+                error instanceof Error ? error : new TypeORMError(String(error))
+            throw error
+        }
+        // Clear state immediately after confirmed commit, before cleanup/loggers/hooks.
+        this.resetTransaction()
+        await this.discardSession(session)
+        this.finishing = false
+        this.dataSource.logger.logQuery("COMMIT", undefined, this)
+        await this.broadcaster.broadcast("AfterTransactionCommit")
+    }
 
-        return ydbQuery
+    private async rollback(): Promise<void> {
+        await this.broadcaster.broadcast("BeforeTransactionRollback")
+        this.finishing = true
+        try {
+            await this.queryTail
+            const session = this.session!
+            if (session.alive) {
+                const response = await session.run((signal) =>
+                    session.client.rollbackTransaction(
+                        { sessionId: session.id, txId: this.txId },
+                        { signal },
+                    ),
+                )
+                this.driver.checkStatus(response)
+            }
+            this.dataSource.logger.logQuery("ROLLBACK", undefined, this)
+        } catch (error) {
+            // Query failures invalidate the entire server-side transaction.
+            if (!this.transactionError) throw error
+        } finally {
+            const session = this.session
+            this.resetTransaction()
+            await this.discardSession(session)
+            this.finishing = false
+        }
+        await this.broadcaster.broadcast("AfterTransactionRollback")
+    }
+
+    private resetTransaction(): void {
+        this.txId = undefined
+        this.session = undefined
+        this.transactionError = undefined
+        this.isTransactionActive = false
+        this.transactionDepth = 0
+    }
+
+    private async discardSession(session = this.session): Promise<void> {
+        if (!session) return
+        await session.close()
+        this.driver.client?.release(session)
     }
 
     /**

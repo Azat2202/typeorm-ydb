@@ -31,6 +31,7 @@ export type SpatialColumnType =
  * Column types where precision and scale properties are used.
  */
 export type WithPrecisionColumnType =
+    | "Decimal" // ydb
     | "float" // mysql, mssql, oracle, sqlite
     | "double" // mysql, sqlite
     | "dec" // oracle, mssql, mysql
@@ -94,6 +95,11 @@ export type UnsignedColumnType =
  * All other regular column types.
  */
 export type SimpleColumnType =
+    | "Interval" // ydb
+    | "Date32" // ydb
+    | "Datetime64" // ydb
+    | "Timestamp64" // ydb
+    | "Interval64" // ydb
     | "simple-array" // typeorm-specific, automatically mapped to string
     // |"string" // typeorm-specific, automatically mapped to varchar depend on platform
     | "simple-json" // typeorm-specific, automatically mapped to string

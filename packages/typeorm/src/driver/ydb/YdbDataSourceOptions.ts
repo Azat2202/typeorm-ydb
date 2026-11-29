@@ -89,12 +89,15 @@ export interface YdbDataSourceOptions extends BaseDataSourceOptions {
     readonly connectTimeout?: number
 
     /**
-     * Session pool options of the query client.
+     * Options of the driver's session pool (shared by queries and transactions).
      */
     readonly poolOptions?: {
         readonly maxSize?: number
+        /** Reserved soft floor; sessions are created lazily, as in SDK 6. */
         readonly minSize?: number
         readonly waitQueueFactor?: number
+        /** Maximum session acquisition time in milliseconds. Default 10000. */
+        readonly acquireTimeout?: number
     }
 
     /**
