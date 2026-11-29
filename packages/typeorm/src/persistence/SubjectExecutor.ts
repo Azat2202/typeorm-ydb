@@ -395,13 +395,16 @@ export class SubjectExecutor {
                     // - when there is no values in insert (only defaults are inserted), since we cannot use DEFAULT VALUES expression for multiple inserted rows
                     // - when entity is a tree table, since tree tables require extra operation per each inserted row
                     // - when oracle is used, since oracle's bulk insertion is very bad
+                    // - when ydb is used, since the order of rows returned by a multi-row insert is not guaranteed
                     if (
                         subject.changeMaps.length === 0 ||
                         subject.metadata.treeType ||
                         this.queryRunner.dataSource.driver.options.type ===
                             "oracle" ||
                         this.queryRunner.dataSource.driver.options.type ===
-                            "sap"
+                            "sap" ||
+                        this.queryRunner.dataSource.driver.options.type ===
+                            "ydb"
                     ) {
                         singleInsertSubjects.push(subject)
                     } else {

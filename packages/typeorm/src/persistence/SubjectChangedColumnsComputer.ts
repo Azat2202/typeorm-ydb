@@ -4,6 +4,7 @@ import { DateUtils } from "../util/DateUtils"
 import { ObjectUtils } from "../util/ObjectUtils"
 import { OrmUtils } from "../util/OrmUtils"
 import type { Subject } from "./Subject"
+import type { YdbDriver } from "../driver/ydb/YdbDriver"
 import { areUint8ArraysEqual, isUint8Array } from "../util/Uint8ArrayUtils"
 
 /**
@@ -106,7 +107,15 @@ export class SubjectChangedColumnsComputer {
 
                 // if both values are not null, normalize special values to make proper comparision
                 if (normalizedValue !== null && databaseValue !== null) {
-                    switch (column.type) {
+                    // ydb type names differ from the names below, e.g. "Timestamp" instead of "timestamp"
+                    const driver = column.entityMetadata.dataSource.driver
+                    const columnType =
+                        driver.options.type === "ydb"
+                            ? (driver as YdbDriver).getChangeComparisonType(
+                                  column,
+                              )
+                            : column.type
+                    switch (columnType) {
                         case "date":
                             normalizedValue = column.isArray
                                 ? normalizedValue.map((date: Date) =>

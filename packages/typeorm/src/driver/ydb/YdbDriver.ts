@@ -16,6 +16,7 @@ import { TableForeignKey } from "../../schema-builder/table/TableForeignKey"
 import { View } from "../../schema-builder/view/View"
 import { ApplyValueTransformers } from "../../util/ApplyValueTransformers"
 import { DateUtils } from "../../util/DateUtils"
+import { OrmUtils } from "../../util/OrmUtils"
 import type { Driver } from "../Driver"
 import type { ColumnType } from "../types/ColumnTypes"
 import type { CteCapabilities } from "../types/CteCapabilities"
@@ -216,7 +217,7 @@ export class YdbDriver implements Driver {
     /**
      * Returns type of upsert supported by driver if any
      */
-    supportedUpsertTypes: UpsertType[] = []
+    supportedUpsertTypes: UpsertType[] = ["primary-key"]
 
     /**
      * Foreign keys are not supported by YDB.
@@ -250,9 +251,9 @@ export class YdbDriver implements Driver {
      */
     mappedDataTypes: MappedColumnTypes = {
         createDate: "Timestamp",
-        createDateDefault: "",
+        createDateDefault: "CurrentUtcTimestamp()",
         updateDate: "Timestamp",
-        updateDateDefault: "",
+        updateDateDefault: "CurrentUtcTimestamp()",
         deleteDate: "Timestamp",
         deleteDateNullable: true,
         version: "Int32",
@@ -288,6 +289,11 @@ export class YdbDriver implements Driver {
     cteCapabilities: CteCapabilities = {
         enabled: false,
     }
+
+    /**
+     * YQL has no CURRENT_TIMESTAMP literal.
+     */
+    currentTimestampExpression = "CurrentUtcTimestamp()"
 
     // -------------------------------------------------------------------------
     // Constructor
@@ -622,6 +628,35 @@ export class YdbDriver implements Driver {
     }
 
     /**
+     * Returns the column type in the form used by change detection of the persistence layer,
+     * which compares dates and json by lower-cased type names like "timestamp" and "json".
+     *
+     * @param column
+     */
+    getChangeComparisonType(column: ColumnMetadata): ColumnType {
+        if (
+            column.type === "simple-array" ||
+            column.type === "simple-json" ||
+            column.type === "simple-enum"
+        )
+            return column.type
+
+        switch (this.normalizeType(column)) {
+            case "Date":
+                return "date"
+            case "Datetime":
+                return "datetime"
+            case "Timestamp":
+                return "timestamp"
+            case "Json":
+            case "JsonDocument":
+                return "json"
+        }
+
+        return column.type
+    }
+
+    /**
      * Creates a database type from a given column metadata.
      * Type names are case-insensitive like in YQL, common aliases of other databases are accepted.
      *
@@ -678,11 +713,20 @@ export class YdbDriver implements Driver {
             return defaultValue()
         }
 
-        if (typeof defaultValue === "string") {
-            return `'${defaultValue.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`
-        }
+        // a string literal without a suffix is a byte string in YQL
+        const type = this.normalizeType(columnMetadata)
+        const suffix =
+            type === "Utf8"
+                ? "u"
+                : type === "Json" || type === "JsonDocument"
+                  ? "j"
+                  : ""
+        const text =
+            typeof defaultValue === "string" && suffix !== "j"
+                ? defaultValue
+                : JSON.stringify(defaultValue)
 
-        return `'${JSON.stringify(defaultValue)}'`
+        return `'${text.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'${suffix}`
     }
 
     /**
@@ -737,9 +781,29 @@ export class YdbDriver implements Driver {
 
     /**
      * Creates generated map of values generated or returned by database after INSERT query.
+     * Values come from the RETURNING clause, so they are hydrated like regular query results.
+     *
+     * @param metadata
+     * @param insertResult
      */
-    createGeneratedMap(): ObjectLiteral | undefined {
-        throw new YdbNotImplementedError("createGeneratedMap")
+    createGeneratedMap(
+        metadata: EntityMetadata,
+        insertResult: ObjectLiteral,
+    ): ObjectLiteral | undefined {
+        if (!insertResult) return undefined
+
+        return Object.keys(insertResult).reduce((map, key) => {
+            const column = metadata.findColumnWithDatabaseName(key)
+            if (column) {
+                OrmUtils.mergeDeep(
+                    map,
+                    column.createValueMap(
+                        this.prepareHydratedValue(insertResult[key], column),
+                    ),
+                )
+            }
+            return map
+        }, {} as ObjectLiteral)
     }
 
     /**
@@ -754,7 +818,7 @@ export class YdbDriver implements Driver {
      * Returns true if driver supports RETURNING / OUTPUT statement.
      */
     isReturningSqlSupported(): boolean {
-        return false
+        return true
     }
 
     /**

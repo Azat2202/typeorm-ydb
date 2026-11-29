@@ -427,6 +427,38 @@ export class InsertQueryBuilder<
     // -------------------------------------------------------------------------
 
     /**
+     * YDB has neither INSERT IGNORE nor ON CONFLICT: UPSERT always replaces rows by the primary key.
+     */
+    protected validateYdbInsertOptions() {
+        if (this.expressionMap.onIgnore) {
+            throw new TypeORMError(
+                `orIgnore() is not supported by YDB. Use upsert() to insert or replace rows by the primary key.`,
+            )
+        }
+
+        const { onUpdate } = this.expressionMap
+        if (
+            onUpdate?.upsertType === "primary-key" &&
+            Array.isArray(onUpdate.conflict) &&
+            this.expressionMap.mainAlias!.hasMetadata
+        ) {
+            const primaryColumns =
+                this.expressionMap.mainAlias!.metadata.primaryColumns.map(
+                    (column) => column.databaseName,
+                )
+            const conflict = onUpdate.conflict
+            if (
+                conflict.length !== primaryColumns.length ||
+                !conflict.every((column) => primaryColumns.includes(column))
+            ) {
+                throw new TypeORMError(
+                    `YDB upsert works only by the primary key (${primaryColumns.join(", ")}), but conflict paths are: ${conflict.join(", ")}.`,
+                )
+            }
+        }
+    }
+
+    /**
      * Creates INSERT express used to perform insert query.
      */
     protected createInsertExpression() {
@@ -453,6 +485,10 @@ export class InsertQueryBuilder<
                 : this.createReturningExpression("insert") // oracle doesnt support returning with multi-row insert
         const columnsExpression = this.createColumnNamesExpression()
         let query = "INSERT "
+
+        if (this.dataSource.driver.options.type === "ydb") {
+            this.validateYdbInsertOptions()
+        }
 
         if (this.expressionMap.onUpdate?.upsertType === "primary-key") {
             query = "UPSERT "
@@ -731,6 +767,7 @@ export class InsertQueryBuilder<
             (DriverUtils.isPostgresFamily(this.dataSource.driver) ||
                 this.dataSource.driver.options.type === "cockroachdb" ||
                 DriverUtils.isMySQLFamily(this.dataSource.driver) ||
+                this.dataSource.driver.options.type === "ydb" ||
                 (this.dataSource.driver.options.type === "oracle" &&
                     !this.expressionMap.insertFromSelect))
         ) {
@@ -1571,7 +1608,15 @@ export class InsertQueryBuilder<
             value === undefined
         ) {
             value = RandomGenerator.uuidv4()
-            expression += this.createParameter(value)
+            expression += this.createParameter(
+                // ydb parameters must be typed by the column (Uuid, not Utf8)
+                this.dataSource.driver.options.type === "ydb"
+                    ? this.dataSource.driver.preparePersistentValue(
+                          value,
+                          column,
+                      )
+                    : value,
+            )
 
             if (!(valueSetIndex in this.expressionMap.locallyGenerated)) {
                 this.expressionMap.locallyGenerated[valueSetIndex] = {}
@@ -1588,7 +1633,8 @@ export class InsertQueryBuilder<
                     valueSets.length > 1) ||
                 DriverUtils.isSQLiteFamily(this.dataSource.driver) ||
                 this.dataSource.driver.options.type === "sap" ||
-                this.dataSource.driver.options.type === "spanner"
+                this.dataSource.driver.options.type === "spanner" ||
+                this.dataSource.driver.options.type === "ydb"
             ) {
                 // unfortunately sqlite does not support DEFAULT expression in INSERT queries
                 if (column.default !== undefined && column.default !== null) {

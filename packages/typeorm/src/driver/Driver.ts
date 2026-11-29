@@ -143,6 +143,12 @@ export interface Driver {
     dummyTableName?: string
 
     /**
+     * SQL expression of the current timestamp used for update and delete date columns.
+     * Default is "CURRENT_TIMESTAMP".
+     */
+    currentTimestampExpression?: string
+
+    /**
      * Performs connection to the database.
      * Depend on driver type it may create a connection pool.
      */

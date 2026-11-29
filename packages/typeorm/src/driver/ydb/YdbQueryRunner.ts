@@ -122,7 +122,9 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
             )
 
             const result = new QueryResult()
-            result.raw = resultSets
+            // rows of a single result set, like in other drivers (query builders read raw[entityIndex])
+            result.raw =
+                resultSets.length > 1 ? resultSets : (resultSets[0] ?? [])
             result.records = resultSets[0] ?? []
             result.affected = this.countAffectedRows(ydbQuery.stats())
 
