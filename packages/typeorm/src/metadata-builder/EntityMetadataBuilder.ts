@@ -801,7 +801,8 @@ export class EntityMetadataBuilder {
             DriverUtils.isMySQLFamily(this.dataSource.driver) ||
             this.dataSource.driver.options.type === "aurora-mysql" ||
             this.dataSource.driver.options.type === "sap" ||
-            this.dataSource.driver.options.type === "spanner"
+            this.dataSource.driver.options.type === "spanner" ||
+            this.dataSource.driver.options.type === "ydb"
         ) {
             const indices = this.metadataArgsStorage
                 .filterUniques(entityMetadata.inheritanceTree)

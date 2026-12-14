@@ -69,6 +69,24 @@ export class PlatformTools {
             // redis
             "redis",
             "ioredis",
+            // YDB
+            "@ydbjs/core",
+            "@ydbjs/auth",
+            "@ydbjs/auth/access-token",
+            "@ydbjs/auth/anonymous",
+            "@ydbjs/auth/metadata",
+            "@ydbjs/auth/static",
+            "@ydbjs/value",
+            "@ydbjs/value/list",
+            "@ydbjs/value/optional",
+            "@ydbjs/value/primitive",
+            "@ydbjs/error",
+            "@ydbjs/api/query",
+            "@bufbuild/protobuf",
+            "@ydbjs/api/value",
+            "@ydbjs/api/operation",
+            "@ydbjs/api/scheme",
+            "@ydbjs/api/table",
         ]
 
         if (!KNOWN_MODULES.includes(name)) {

@@ -142,6 +142,12 @@ export class ColumnMetadata {
      */
     onUpdate?: string
 
+    /** Distinguishes implicit ORM date behavior from explicit schema defaults. */
+    isDefaultSetByDriver = false
+
+    /** Whether onUpdate was supplied implicitly for an UpdateDateColumn. */
+    isOnUpdateSetByDriver = false
+
     /**
      * The precision for a decimal (exact numeric) column (applies only for decimal column),
      * which is the maximum number of digits that are stored for the values.
@@ -479,7 +485,10 @@ export class ColumnMetadata {
         if (this.isTreeLevel) this.type = driver.mappedDataTypes.treeLevel
         if (this.isCreateDate) {
             if (!this.type) this.type = driver.mappedDataTypes.createDate
-            this.default ??= () => driver.mappedDataTypes.createDateDefault
+            if (this.default == null) {
+                this.default = () => driver.mappedDataTypes.createDateDefault
+                this.isDefaultSetByDriver = true
+            }
             // skip precision if it was explicitly set to "null" in column options. Otherwise use default precision if it exist.
             if (
                 this.precision === undefined &&
@@ -490,8 +499,14 @@ export class ColumnMetadata {
         }
         if (this.isUpdateDate) {
             if (!this.type) this.type = driver.mappedDataTypes.updateDate
-            this.default ??= () => driver.mappedDataTypes.updateDateDefault
-            this.onUpdate ??= driver.mappedDataTypes.updateDateDefault
+            if (this.default == null) {
+                this.default = () => driver.mappedDataTypes.updateDateDefault
+                this.isDefaultSetByDriver = true
+            }
+            if (this.onUpdate == null) {
+                this.onUpdate = driver.mappedDataTypes.updateDateDefault
+                this.isOnUpdateSetByDriver = true
+            }
             // skip precision if it was explicitly set to "null" in column options. Otherwise use default precision if it exist.
             if (
                 this.precision === undefined &&

@@ -80,6 +80,7 @@ export class RdbmsSchemaBuilder implements SchemaBuilder {
         // In Spanner queries against the INFORMATION_SCHEMA can be used in a read-only transaction,
         // but not in a read-write transaction.
         const isUsingTransactions =
+            this.dataSource.driver.supportsTransactionalDdl !== false &&
             !(this.dataSource.driver.options.type === "cockroachdb") &&
             !(this.dataSource.driver.options.type === "spanner") &&
             this.dataSource.options.migrationsTransactionMode !== "none"
@@ -91,7 +92,11 @@ export class RdbmsSchemaBuilder implements SchemaBuilder {
         }
 
         try {
-            await this.createMetadataTableIfNecessary(this.queryRunner)
+            // Existing drivers may need this table while loading views. A
+            // preflighting driver must be able to inspect a missing metadata
+            // table and defer its creation until validation succeeds.
+            if (!this.dataSource.driver.validateSchemaSync)
+                await this.createMetadataTableIfNecessary(this.queryRunner)
             // Flush the queryRunner table & view cache
             const tablePaths = this.entityToSyncMetadatas.map((metadata) =>
                 this.getTablePath(metadata),
@@ -102,6 +107,10 @@ export class RdbmsSchemaBuilder implements SchemaBuilder {
 
             this.tables = await this.queryRunner.getTables(tablePaths)
             this.views = await this.queryRunner.getViews(viewPaths)
+
+            this.dataSource.driver.validateSchemaSync?.(this.tables, this.views)
+            if (this.dataSource.driver.validateSchemaSync)
+                await this.createMetadataTableIfNecessary(this.queryRunner)
 
             await this.executeSchemaSyncOperationsInProperOrder()
 
@@ -159,6 +168,8 @@ export class RdbmsSchemaBuilder implements SchemaBuilder {
             )
             this.tables = await this.queryRunner.getTables(tablePaths)
             this.views = await this.queryRunner.getViews(viewPaths)
+
+            this.dataSource.driver.validateSchemaSync?.(this.tables, this.views)
 
             this.queryRunner.enableSqlMemory()
             await this.executeSchemaSyncOperationsInProperOrder()
@@ -1384,6 +1395,17 @@ export class RdbmsSchemaBuilder implements SchemaBuilder {
                 schema: schema,
                 name: typeormMetadataTable,
                 columns: [
+                    ...(this.dataSource.options.type === "ydb"
+                        ? [
+                              {
+                                  name: "id",
+                                  type: "Int64",
+                                  isPrimary: true,
+                                  isGenerated: true,
+                                  generationStrategy: "increment" as const,
+                              },
+                          ]
+                        : []),
                     {
                         name: "type",
                         type: this.dataSource.driver.normalizeType({

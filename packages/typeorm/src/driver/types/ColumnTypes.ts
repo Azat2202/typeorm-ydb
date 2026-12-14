@@ -2,6 +2,9 @@
  * Column types used for `@PrimaryGeneratedColumn()` decorator.
  */
 export type PrimaryGeneratedColumnType =
+    | "Int16" // ydb
+    | "Int32" // ydb
+    | "Int64" // ydb
     | "int" // mysql, mssql, oracle, sqlite, sap
     | "int2" // postgres, sqlite, cockroachdb
     | "int4" // postgres, cockroachdb
@@ -31,6 +34,7 @@ export type SpatialColumnType =
  * Column types where precision and scale properties are used.
  */
 export type WithPrecisionColumnType =
+    | "Decimal" // ydb
     | "float" // mysql, mssql, oracle, sqlite
     | "double" // mysql, sqlite
     | "dec" // oracle, mssql, mysql
@@ -56,6 +60,8 @@ export type WithPrecisionColumnType =
  * Column types where column length is used.
  */
 export type WithLengthColumnType =
+    | "Utf8" // ydb
+    | "String" // ydb
     | "character varying" // postgres, cockroachdb
     | "varying character" // sqlite
     | "char varying" // cockroachdb
@@ -92,6 +98,11 @@ export type UnsignedColumnType =
  * All other regular column types.
  */
 export type SimpleColumnType =
+    | "Interval" // ydb
+    | "Date32" // ydb
+    | "Datetime64" // ydb
+    | "Timestamp64" // ydb
+    | "Interval64" // ydb
     | "simple-array" // typeorm-specific, automatically mapped to string
     // |"string" // typeorm-specific, automatically mapped to varchar depend on platform
     | "simple-json" // typeorm-specific, automatically mapped to string
@@ -214,6 +225,24 @@ export type SimpleColumnType =
     | "array" // cockroachdb, sap, spanner
     | "cube" // postgres
     | "ltree" // postgres
+    | "Bool" // ydb
+    | "Int8" // ydb
+    | "Int16" // ydb
+    | "Int32" // ydb
+    | "Int64" // ydb
+    | "Uint8" // ydb
+    | "Uint16" // ydb
+    | "Uint32" // ydb
+    | "Uint64" // ydb
+    | "Float" // ydb
+    | "Double" // ydb
+    | "Text" // ydb
+    | "Json" // ydb
+    | "JsonDocument" // ydb
+    | "Uuid" // ydb
+    | "Date" // ydb
+    | "Datetime" // ydb
+    | "Timestamp" // ydb
 
 /**
  * Any column type column can be.

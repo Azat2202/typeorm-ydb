@@ -500,7 +500,9 @@ export class SoftDeleteQueryBuilder<Entity extends ObjectLiteral>
             case "soft-delete":
                 updateColumnAndValues.push(
                     this.escape(metadata.deleteDateColumn.databaseName) +
-                        " = CURRENT_TIMESTAMP",
+                        " = " +
+                        (this.dataSource.driver.currentTimestampExpression ??
+                            "CURRENT_TIMESTAMP"),
                 )
                 break
             case "restore":
@@ -524,7 +526,9 @@ export class SoftDeleteQueryBuilder<Entity extends ObjectLiteral>
         if (metadata.updateDateColumn)
             updateColumnAndValues.push(
                 this.escape(metadata.updateDateColumn.databaseName) +
-                    " = CURRENT_TIMESTAMP",
+                    " = " +
+                    (this.dataSource.driver.currentTimestampExpression ??
+                        "CURRENT_TIMESTAMP"),
             ) // todo: fix issue with CURRENT_TIMESTAMP(6) being used, can "DEFAULT" be used?!
 
         if (updateColumnAndValues.length <= 0) {

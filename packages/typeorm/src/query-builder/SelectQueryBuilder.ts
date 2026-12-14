@@ -7,6 +7,7 @@ import type { MysqlDriver } from "../driver/mysql/MysqlDriver"
 import type { ReactNativeDriver } from "../driver/react-native/ReactNativeDriver"
 import type { AbstractSqliteDriver } from "../driver/sqlite-abstract/AbstractSqliteDriver"
 import type { SqlServerDriver } from "../driver/sqlserver/SqlServerDriver"
+import type { YdbDriver } from "../driver/ydb/YdbDriver"
 import { TypeORMError } from "../error"
 import { EntityNotFoundError } from "../error/EntityNotFoundError"
 import { EntityPropertyNotFoundError } from "../error/EntityPropertyNotFoundError"
@@ -2757,6 +2758,10 @@ export class SelectQueryBuilder<Entity extends ObjectLiteral>
             if (hasLimit && hasOffset)
                 return " LIMIT " + limit + " OFFSET " + offset
             if (hasLimit) return " LIMIT " + limit
+            // ydb supports OFFSET only together with LIMIT;
+            // LIMIT + OFFSET must not overflow: with Uint64 or Int64 max values the query fails or hangs
+            if (hasOffset && this.dataSource.driver.options.type === "ydb")
+                return " LIMIT 2147483647 OFFSET " + offset
             if (hasOffset) return " OFFSET " + offset
         }
 
@@ -3169,6 +3174,18 @@ export class SelectQueryBuilder<Entity extends ObjectLiteral>
             return `COUNT(DISTINCT(CONCAT(${columnsExpression})))`
         }
 
+        if (this.dataSource.driver.options.type === "ydb") {
+            // ydb does not concatenate values of different types without casting them to a string
+            if (columns.length === 1) {
+                return `COUNT(DISTINCT(${columns[0]}))`
+            }
+
+            const columnsExpression = columns
+                .map((column) => `CAST(${column} AS Utf8)`)
+                .join(" || '|;|' || ")
+            return `COUNT(DISTINCT(${columnsExpression}))`
+        }
+
         // If all else fails, fall back to a `COUNT` and `DISTINCT` across all the primary columns concatenated.
         // Per the SQL spec, this is the canonical string concatenation mechanism which is most
         // likely to work across servers implementing the SQL standard.
@@ -3529,16 +3546,20 @@ export class SelectQueryBuilder<Entity extends ObjectLiteral>
                             primaryColumn.databaseName,
                         ),
                     )
-                    if (!orderBys[columnAlias])
-                        // make sure we aren't overriding user-defined order in inverse direction
-                        orderBys[columnAlias] = "ASC"
-
                     const alias = DriverUtils.buildAlias(
                         this.dataSource.driver,
                         undefined,
                         "ids_" + mainAliasName,
                         primaryColumn.databaseName,
                     )
+
+                    if (this.dataSource.driver.options.type === "ydb") {
+                        // ydb orders a DISTINCT query only by its output columns
+                        if (!orderBys[`${distinctAlias}.${columnAlias}`])
+                            orderBys[this.escape(alias)] = "ASC"
+                    } else if (!orderBys[columnAlias])
+                        // make sure we aren't overriding user-defined order in inverse direction
+                        orderBys[columnAlias] = "ASC"
 
                     return `${distinctAlias}.${columnAlias} AS ${this.escape(
                         alias,
@@ -4441,10 +4462,14 @@ export class SelectQueryBuilder<Entity extends ObjectLiteral>
                         )
                     }
 
-                    // MSSQL requires parameters to carry extra type information
+                    // MSSQL and YDB require parameters to carry extra type information
                     if (this.dataSource.driver.options.type === "mssql") {
                         parameterValue = (
                             this.dataSource.driver as SqlServerDriver
+                        ).parametrizeValues(column, parameterValue)
+                    } else if (this.dataSource.driver.options.type === "ydb") {
+                        parameterValue = (
+                            this.dataSource.driver as YdbDriver
                         ).parametrizeValues(column, parameterValue)
                     }
 
