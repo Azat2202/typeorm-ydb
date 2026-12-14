@@ -98,6 +98,7 @@
     "yargs": "^18.1.0"
   },
   "devDependencies": {
+    "@bufbuild/protobuf": "^2.12.0",
     "@eslint/js": "^10.0.1",
     "@google-cloud/spanner": "^8.11.0",
     "@sap/hana-client": "^2.29.27",
@@ -149,6 +150,7 @@
     "typescript-eslint": "^8.69.0"
   },
   "peerDependencies": {
+    "@bufbuild/protobuf": "^2.12.0",
     "@google-cloud/spanner": "^8.0.0",
     "@sap/hana-client": "^2.14.22",
     "@ydbjs/api": "^6.0.7",
@@ -171,6 +173,9 @@
     "typeorm-aurora-data-api-driver": "^3.0.0"
   },
   "peerDependenciesMeta": {
+    "@bufbuild/protobuf": {
+      "optional": true
+    },
     "@google-cloud/spanner": {
       "optional": true
     },

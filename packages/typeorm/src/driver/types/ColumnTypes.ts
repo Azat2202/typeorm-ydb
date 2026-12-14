@@ -2,6 +2,9 @@
  * Column types used for `@PrimaryGeneratedColumn()` decorator.
  */
 export type PrimaryGeneratedColumnType =
+    | "Int16" // ydb
+    | "Int32" // ydb
+    | "Int64" // ydb
     | "int" // mysql, mssql, oracle, sqlite, sap
     | "int2" // postgres, sqlite, cockroachdb
     | "int4" // postgres, cockroachdb

@@ -1,6 +1,9 @@
 import type { CredentialsProvider } from "@ydbjs/auth"
 import type { Driver as YdbSdkDriver } from "@ydbjs/core"
 import type * as YdbQueryApi from "@ydbjs/api/query"
+import type * as YdbSchemeApi from "@ydbjs/api/scheme"
+import type * as YdbTableApi from "@ydbjs/api/table"
+import type * as Protobuf from "@bufbuild/protobuf"
 import type { ObjectLiteral } from "../../common/ObjectLiteral"
 import type { DataSource } from "../../data-source"
 import { DriverPackageNotInstalledError } from "../../error/DriverPackageNotInstalledError"
@@ -27,11 +30,20 @@ import type { OnDeleteType } from "../../metadata/types/OnDeleteType"
 import type { ReplicationMode } from "../types/ReplicationMode"
 import type { UpsertType } from "../types/UpsertType"
 import type { YdbDataSourceOptions } from "./YdbDataSourceOptions"
-import { YdbNotImplementedError } from "./YdbNotImplementedError"
 import { isYdbValue, type YdbValueModules } from "./YdbParameters"
 import { YdbQueryRunner } from "./YdbQueryRunner"
 import { YdbSessionPool } from "./YdbSessionPool"
 import { encodeYdbSpecial } from "./YdbValueCodec"
+import { TableUtils } from "../../schema-builder/util/TableUtils"
+import type { TableColumnOptions } from "../../schema-builder/options/TableColumnOptions"
+import { YdbSchemaReader } from "./YdbSchemaReader"
+import {
+    validateYdbTable,
+    validateYdbColumn,
+    validateYdbIndex,
+    ydbDefaultKey,
+    ydbDefaultSql,
+} from "./YdbSchemaUtils"
 
 /**
  * Organizes communication with YDB.
@@ -167,6 +179,12 @@ export class YdbDriver implements Driver {
     ydbValueApi: any
 
     ydbStatus: any
+
+    ydbScheme: typeof YdbSchemeApi
+    ydbTable: typeof YdbTableApi
+    ydbProtobuf: typeof Protobuf
+
+    supportsTransactionalDdl = false
 
     /**
      * Database path, e.g. "/local".
@@ -763,6 +781,17 @@ export class YdbDriver implements Driver {
         }
 
         const type = this.normalizeType(columnMetadata)
+        if (
+            /^(?:U?int\d+|Float|Double)$/i.test(type) &&
+            typeof defaultValue !== "function"
+        ) {
+            const text = String(defaultValue)
+            if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text))
+                throw new TypeORMError(
+                    `YDB: invalid numeric DEFAULT for ${type}`,
+                )
+            return ydbDefaultSql(defaultValue, { type })
+        }
         if (type === "Decimal" && typeof defaultValue !== "function") {
             const precision = columnMetadata.precision ?? 22
             const scale = columnMetadata.scale ?? 9
@@ -785,6 +814,35 @@ export class YdbDriver implements Driver {
 
         if (typeof defaultValue === "function") {
             return defaultValue()
+        }
+
+        if (
+            [
+                "Date",
+                "Datetime",
+                "Timestamp",
+                "Date32",
+                "Datetime64",
+                "Timestamp64",
+                "Interval",
+                "Interval64",
+                "Uuid",
+                "String",
+                "Json",
+                "JsonDocument",
+            ].includes(type)
+        ) {
+            if (
+                [
+                    "Date32",
+                    "Datetime64",
+                    "Timestamp64",
+                    "Interval",
+                    "Interval64",
+                ].includes(type)
+            )
+                encodeYdbSpecial(type, defaultValue, this.ydbValueApi)
+            return ydbDefaultSql(defaultValue, { type })
         }
 
         // a string literal without a suffix is a byte string in YQL
@@ -885,9 +943,164 @@ export class YdbDriver implements Driver {
     /**
      * Differentiate columns of this table and columns from the given column metadatas columns
      * and returns only changed.
+     *
+     * @param tableColumns
+     * @param columnMetadatas
      */
-    findChangedColumns(): ColumnMetadata[] {
-        throw new YdbNotImplementedError("findChangedColumns")
+    findChangedColumns(
+        tableColumns: TableColumn[],
+        columnMetadatas: ColumnMetadata[],
+    ): ColumnMetadata[] {
+        return columnMetadatas.filter((metadata) => {
+            if (metadata.isVirtualProperty) return false
+            const stored = tableColumns.find(
+                (column) => column.name === metadata.databaseName,
+            )
+            if (!stored) return false
+            const expected = TableUtils.createTableColumnOptions(metadata, this)
+            const generated =
+                metadata.isGenerated && metadata.generationStrategy !== "uuid"
+            return (
+                stored.type !== expected.type ||
+                stored.isNullable !== expected.isNullable ||
+                stored.isPrimary !== expected.isPrimary ||
+                stored.isGenerated !== generated ||
+                (generated &&
+                    stored.generationStrategy !==
+                        metadata.generationStrategy) ||
+                (stored.type === "Decimal" &&
+                    ((stored.precision ?? 22) !== (expected.precision ?? 22) ||
+                        (stored.scale ?? 9) !== (expected.scale ?? 9))) ||
+                ydbDefaultKey(stored.default, stored) !==
+                    ydbDefaultKey(expected.default, {
+                        type: this.normalizeType(metadata),
+                        precision: expected.precision,
+                        scale: expected.scale,
+                    })
+            )
+        })
+    }
+
+    getSchemaColumnOptions(
+        column: ColumnMetadata,
+    ): Partial<TableColumnOptions> {
+        const sql = this.normalizeDefault(column)
+        const automaticDate =
+            column.isDefaultSetByDriver &&
+            (column.isCreateDate || column.isUpdateDate)
+        return {
+            default: automaticDate ? undefined : sql,
+            onUpdate: column.isOnUpdateSetByDriver
+                ? undefined
+                : column.onUpdate,
+            isGenerated:
+                column.isGenerated && column.generationStrategy !== "uuid",
+            generationStrategy:
+                column.generationStrategy === "uuid"
+                    ? undefined
+                    : column.generationStrategy,
+        }
+    }
+
+    validateSchemaSync(tables: Table[], views: View[]): void {
+        const reader = new YdbSchemaReader(this)
+        for (const metadata of this.dataSource.entityMetadatas.filter(
+            (metadata) => metadata.synchronize && metadata.tableType === "view",
+        )) {
+            if (
+                metadata.tableMetadataArgs.materialized ||
+                metadata.indices.length
+            )
+                throw new TypeORMError(
+                    "YDB: materialized views and view indexes are not supported",
+                )
+            if (!metadata.expression)
+                throw new TypeORMError("YDB: a view requires an expression")
+            if (
+                typeof metadata.expression === "function" &&
+                Object.keys(
+                    metadata.expression(this.dataSource).getParameters(),
+                ).length
+            )
+                throw new TypeORMError(
+                    "YDB: view definitions cannot contain query parameters",
+                )
+            const existing = views.find(
+                (view) =>
+                    reader.relative(
+                        this.buildTableName(
+                            this.parseTableName(view).tableName,
+                            this.parseTableName(view).schema,
+                        ),
+                    ) === reader.relative(metadata.tablePath),
+            )
+            if (existing && !existing.expression)
+                throw new TypeORMError(
+                    `YDB: cannot synchronize view "${existing.name}" without its TypeORM-managed definition; drop or manage it explicitly`,
+                )
+        }
+        for (const metadata of this.dataSource.entityMetadatas.filter(
+            (metadata) =>
+                metadata.synchronize &&
+                metadata.tableType !== "view" &&
+                metadata.tableType !== "entity-child",
+        )) {
+            if (metadata.foreignKeys.length)
+                throw new TypeORMError(
+                    "YDB: FOREIGN KEY constraints are not supported; set createForeignKeyConstraints: false on relations",
+                )
+            const expected = Table.create(metadata, this)
+            validateYdbTable(this, expected)
+            const stored = tables.find(
+                (table) =>
+                    reader.relative(
+                        this.buildTableName(
+                            this.parseTableName(table).tableName,
+                            this.parseTableName(table).schema,
+                        ),
+                    ) === reader.relative(metadata.tablePath),
+            )
+            if (!stored) continue
+            const changed = this.findChangedColumns(
+                stored.columns,
+                metadata.columns.filter((column) => !column.isVirtualProperty),
+            )
+            if (changed.length)
+                throw new TypeORMError(
+                    `YDB: changing existing columns is not supported (${changed.map((column) => column.databaseName).join(", ")}); use an explicit data migration`,
+                )
+            const added = expected.columns.filter(
+                (column) => !stored.findColumnByName(column.name),
+            )
+            const removed = stored.columns.filter(
+                (column) => !expected.findColumnByName(column.name),
+            )
+            if (added.length && removed.length)
+                throw new TypeORMError(
+                    "YDB: automatic column renaming or combined drop/add is not supported; use an explicit data migration",
+                )
+            if (
+                stored.primaryColumns
+                    .map((column) => column.name)
+                    .join("\0") !==
+                expected.primaryColumns.map((column) => column.name).join("\0")
+            )
+                throw new TypeORMError(
+                    "YDB: changing the primary key is not supported",
+                )
+            for (const column of added) validateYdbColumn(this, column, true)
+            for (const index of expected.indices) {
+                const existing = stored.indices.find(
+                    (candidate) => candidate.name === index.name,
+                )
+                if (
+                    existing?.isUnique !== index.isUnique ||
+                    existing?.columnNames.join("\0") !==
+                        index.columnNames.join("\0")
+                )
+                    validateYdbIndex(index, false)
+            }
+        }
     }
 
     /**
@@ -1135,6 +1348,9 @@ export class YdbDriver implements Driver {
         try {
             this.ydbCore = PlatformTools.load("@ydbjs/core")
             this.ydbQuery = PlatformTools.load("@ydbjs/api/query")
+            this.ydbScheme = PlatformTools.load("@ydbjs/api/scheme")
+            this.ydbTable = PlatformTools.load("@ydbjs/api/table")
+            this.ydbProtobuf = PlatformTools.load("@bufbuild/protobuf")
             this.ydbValueApi = PlatformTools.load("@ydbjs/api/value")
             this.ydbStatus = PlatformTools.load(
                 "@ydbjs/api/operation",
@@ -1149,7 +1365,7 @@ export class YdbDriver implements Driver {
         } catch {
             throw new DriverPackageNotInstalledError(
                 "YDB",
-                "@ydbjs/core @ydbjs/value @ydbjs/api @ydbjs/auth @ydbjs/error",
+                "@ydbjs/core @ydbjs/value @ydbjs/api @ydbjs/auth @ydbjs/error @bufbuild/protobuf",
             )
         }
     }

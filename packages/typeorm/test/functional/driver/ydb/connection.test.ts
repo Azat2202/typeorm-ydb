@@ -6,7 +6,6 @@ import { TypeORMError } from "../../../../src/error/TypeORMError"
 import type { YdbDataSourceOptions } from "../../../../src/driver/ydb/YdbDataSourceOptions"
 import type { YdbDriver } from "../../../../src/driver/ydb/YdbDriver"
 import { YdbNotImplementedError } from "../../../../src/driver/ydb/YdbNotImplementedError"
-import { Table } from "../../../../src/schema-builder/table/Table"
 import {
     closeTestingConnections,
     createTestingConnections,
@@ -77,10 +76,10 @@ describe("driver > ydb > connection", () => {
                 const queryRunner = dataSource.createQueryRunner()
                 try {
                     await expect(
-                        queryRunner.createTable(new Table({ name: "t" })),
+                        queryRunner.stream("SELECT 1"),
                     ).to.be.rejectedWith(
                         YdbNotImplementedError,
-                        "createTable is not implemented yet",
+                        "stream is not implemented yet",
                     )
                 } finally {
                     await queryRunner.release()

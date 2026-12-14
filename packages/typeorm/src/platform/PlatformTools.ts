@@ -82,6 +82,7 @@ export class PlatformTools {
             "@ydbjs/value/primitive",
             "@ydbjs/error",
             "@ydbjs/api/query",
+            "@bufbuild/protobuf",
             "@ydbjs/api/value",
             "@ydbjs/api/operation",
             "@ydbjs/api/scheme",

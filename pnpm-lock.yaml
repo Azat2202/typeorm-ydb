@@ -187,6 +187,9 @@ importers:
         specifier: ^18.1.0
         version: 18.1.0
     devDependencies:
+      '@bufbuild/protobuf':
+        specifier: ^2.12.0
+        version: 2.12.0
       '@eslint/js':
         specifier: ^10.0.1
         version: 10.0.1(eslint@10.9.1)

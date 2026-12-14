@@ -1,7 +1,8 @@
 # YDB
 
 The YDB driver uses the native Query Service through `@ydbjs/core`,
-`@ydbjs/api`, `@ydbjs/auth`, `@ydbjs/error`, and `@ydbjs/value`.
+`@ydbjs/api`, `@ydbjs/auth`, `@ydbjs/error`, and `@ydbjs/value`, plus
+`@bufbuild/protobuf` (2.12+) for schema RPC result decoding.
 It owns its session pool and value codecs; it does not use `@ydbjs/query`
 transactions or their automatic retries.
 
@@ -16,9 +17,66 @@ const dataSource = new DataSource({
 })
 ```
 
-Schema synchronization and migration support are not implemented yet. Create
-tables with raw DDL outside transactions. Foreign keys and pessimistic locks
-are not supported.
+Schema synchronization is supported for row-oriented tables and regular views.
+Migration/CLI integration is a separate development stage. Foreign keys and
+pessimistic locks are not supported.
+
+## Schema synchronization and DDL
+
+For development, enable `synchronize: true`. As with other TypeORM drivers,
+do not use automatic synchronization against production data. An unchanged
+schema produces no DDL on subsequent synchronizations.
+
+The driver reads paths through Scheme Service (`listDirectory`, `describePath`)
+and columns, primary keys, indexes, defaults, and sequences through Table Service
+(`describeTable`). Table Service sessions are separate from transactional Query
+Service sessions and are closed after introspection. Relative and absolute
+paths inside the connected database are accepted; `schema` on an entity denotes
+a directory path, not a SQL schema. Unfiltered `getTables()` walks directories,
+excluding system objects and index implementation tables.
+
+Supported operations:
+
+- Create/drop/rename tables. Every table must have a nonempty primary key.
+- `@PrimaryGeneratedColumn()` on `Int16`, `Int32`, or `Int64` produces
+  `SmallSerial`, `Serial`, or `BigSerial`; introspection recovers the underlying
+  integer type and generation strategy. UUID generation remains client-side.
+- Create/drop ordinary global synchronous indexes. `unique: true`, `@Unique`,
+  and unique `@Index` declarations are emitted inside `CREATE TABLE`.
+- Add/drop non-key columns. Adding a `NOT NULL` column requires a non-null
+  literal DEFAULT, even when the table happens to be empty.
+- Create/drop non-materialized views. TypeORM-managed view expressions are stored
+  in `typeorm_metadata`, whose surrogate `BigSerial` primary key satisfies YDB's
+  mandatory-PK requirement. Existence is checked against Scheme Service, not just
+  metadata records. An external view without a stored definition can be listed
+  and explicitly dropped, but cannot be automatically synchronized. Changes to
+  view SQL made outside TypeORM are not detected from the stored definition.
+
+DDL runs **without a transaction**, regardless of the schema synchronization
+transaction setting. QueryRunner DDL methods reject an active transaction. A
+sequence of schema changes can therefore be partially applied if a server error
+occurs; automatic retries and automatic table rebuilding are not performed.
+
+Renaming/changing an existing column (including type, nullability, default, or
+Decimal precision/scale), changing the primary key, adding a unique index to an
+existing table, and FOREIGN KEY/CHECK/EXCLUDE constraints are unsupported. The
+synchronizer preflights these changes before executing DDL. It also rejects
+combined column removal/addition rather than guessing that a rename is safe.
+Write an explicit data migration when values must be transferred between columns.
+Relations used with synchronization must set `createForeignKeyConstraints: false`.
+
+Defaults are typed literals, including Decimal, dates, intervals, JSON and binary
+values. Different literal spellings are compared by their typed values, not SQL
+text. Explicit dynamic defaults such as `default: () => "CurrentUtcTimestamp()"`
+are rejected by schema synchronization. Implicit `CreateDateColumn` and
+`UpdateDateColumn` expressions are instead supplied by TypeORM in INSERT/UPDATE;
+they do **not** create server-side DEFAULT or ON UPDATE clauses. Direct SQL
+inserts outside TypeORM must supply those timestamps themselves.
+
+DDL is recorded in QueryRunner SQL-memory mode. Dropping data is not reversible;
+in particular, a dropped unique index cannot be recreated on an existing table.
+No reverse ADD UNIQUE statement is fabricated, and SQL-memory generation rejects
+dropping a column together with its unique indexes.
 
 ## Transactions
 

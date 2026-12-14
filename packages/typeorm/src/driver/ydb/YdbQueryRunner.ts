@@ -11,8 +11,18 @@ import type { ReadStream } from "../../platform/PlatformTools"
 import { BaseQueryRunner } from "../../query-runner/BaseQueryRunner"
 import { QueryResult } from "../../query-runner/QueryResult"
 import type { QueryRunner } from "../../query-runner/QueryRunner"
-import type { Table } from "../../schema-builder/table/Table"
-import type { View } from "../../schema-builder/view/View"
+import { Table } from "../../schema-builder/table/Table"
+import type { TableColumn } from "../../schema-builder/table/TableColumn"
+import { TableIndex } from "../../schema-builder/table/TableIndex"
+import { View } from "../../schema-builder/view/View"
+import { Query } from "../../driver/Query"
+import { MetadataTableType } from "../types/MetadataTableType"
+import { YdbSchemaReader } from "./YdbSchemaReader"
+import {
+    validateYdbTable,
+    validateYdbColumn,
+    validateYdbIndex,
+} from "./YdbSchemaUtils"
 import { Broadcaster } from "../../subscriber/Broadcaster"
 import { BroadcasterResult } from "../../subscriber/BroadcasterResult"
 import type { ReplicationMode } from "../types/ReplicationMode"
@@ -313,7 +323,7 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
     }
 
     async getCurrentDatabase(): Promise<string | undefined> {
-        throw new YdbNotImplementedError("getCurrentDatabase")
+        return this.driver.database
     }
 
     async hasSchema(): Promise<boolean> {
@@ -321,15 +331,25 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
     }
 
     async getCurrentSchema(): Promise<string | undefined> {
-        throw new YdbNotImplementedError("getCurrentSchema")
+        return undefined
     }
 
-    async hasTable(): Promise<boolean> {
-        throw new YdbNotImplementedError("hasTable")
+    async hasTable(tableOrName: Table | string): Promise<boolean> {
+        await this.connect()
+        const entry = await new YdbSchemaReader(this.driver).entry(
+            this.getTablePath(tableOrName),
+        )
+        return entry?.type === this.driver.ydbScheme.Entry_Type.TABLE
     }
 
-    async hasColumn(): Promise<boolean> {
-        throw new YdbNotImplementedError("hasColumn")
+    async hasColumn(
+        tableOrName: Table | string,
+        column: TableColumn | string,
+    ): Promise<boolean> {
+        const tables = await this.loadTables([this.getTablePath(tableOrName)])
+        return !!tables[0]?.findColumnByName(
+            typeof column === "string" ? column : column.name,
+        )
     }
 
     async createDatabase(): Promise<void> {
@@ -348,56 +368,240 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
         throw new YdbNotImplementedError("dropSchema")
     }
 
-    async createTable(): Promise<void> {
-        throw new YdbNotImplementedError("createTable")
+    async createTable(
+        table: Table,
+        ifNotExist = false,
+        createForeignKeys = true,
+        createIndices = true,
+    ): Promise<void> {
+        this.assertDdl()
+        if (ifNotExist && !this.sqlMemoryMode && (await this.hasTable(table)))
+            return
+        if (createForeignKeys && table.foreignKeys.length)
+            throw new YdbNotImplementedError("FOREIGN KEY")
+        const created = table.clone()
+        created.indices = created.indices.filter(
+            (index) => createIndices || index.isUnique,
+        )
+        this.ensureIndexNames(created)
+        validateYdbTable(this.driver, created)
+        await this.executeQueries(
+            this.createTableSql(created, ifNotExist),
+            new Query(`DROP TABLE ${this.escapeSchemaPath(table)}`),
+        )
+        // The schema builder retains its own table reference. Reflect inline
+        // indexes there too, even when it requested separate index creation.
+        for (const index of created.indices) {
+            const original = table.indices.find(
+                (candidate) =>
+                    candidate.columnNames.join("\0") ===
+                        index.columnNames.join("\0") &&
+                    candidate.isUnique === index.isUnique,
+            )
+            if (original) original.name = index.name
+        }
+        if (!this.loadedTables.includes(table)) this.loadedTables.push(created)
     }
 
-    async dropTable(): Promise<void> {
-        throw new YdbNotImplementedError("dropTable")
+    async dropTable(
+        target: Table | string,
+        ifExists = false,
+        _dropForeignKeys = true,
+        _dropIndices = true,
+    ): Promise<void> {
+        this.assertDdl()
+        if (ifExists && !this.sqlMemoryMode && !(await this.hasTable(target)))
+            return
+        const table = await this.schemaTable(target)
+        await this.executeQueries(
+            new Query(
+                `DROP TABLE ${ifExists ? "IF EXISTS " : ""}${this.escapeSchemaPath(table)}`,
+            ),
+            this.createTableSql(table),
+        )
+        this.loadedTables = this.loadedTables.filter(
+            (candidate) =>
+                this.getTablePath(candidate) !== this.getTablePath(table),
+        )
     }
 
-    async createView(): Promise<void> {
-        throw new YdbNotImplementedError("createView")
+    async createView(view: View, syncWithMetadata = false): Promise<void> {
+        this.assertDdl()
+        if (view.materialized)
+            throw new YdbNotImplementedError("materialized views")
+        const expression = this.viewExpression(view)
+        const up = [
+            new Query(
+                `CREATE VIEW ${this.escapeSchemaPath(view)} WITH (security_invoker = TRUE) AS ${expression}`,
+            ),
+        ]
+        const down = [new Query(`DROP VIEW ${this.escapeSchemaPath(view)}`)]
+        if (syncWithMetadata) {
+            up.push(this.viewMetadata(view, false))
+            down.push(this.viewMetadata(view, true))
+        }
+        await this.executeQueries(up, down)
+        this.loadedViews.push(view)
     }
 
-    async dropView(): Promise<void> {
-        throw new YdbNotImplementedError("dropView")
+    async dropView(target: View | string, ifExists = false): Promise<void> {
+        this.assertDdl()
+        const name = this.getTablePath(target)
+        const views =
+            target instanceof View ? [target] : await this.loadViews([name])
+        if (!views.length) {
+            if (ifExists) return
+            throw new TypeORMError(`View "${name}" does not exist`)
+        }
+        const view = views[0]
+        const up: Query[] = []
+        if (await this.hasTable(this.getTypeormMetadataTableName()))
+            up.push(this.viewMetadata(view, true))
+        up.push(new Query(`DROP VIEW ${this.escapeSchemaPath(view)}`))
+        const down = view.expression
+            ? [
+                  new Query(
+                      `CREATE VIEW ${this.escapeSchemaPath(view)} WITH (security_invoker = TRUE) AS ${this.viewExpression(view)}`,
+                  ),
+              ]
+            : []
+        await this.executeQueries(up, down)
+        this.loadedViews = this.loadedViews.filter(
+            (candidate) => this.getTablePath(candidate) !== name,
+        )
     }
 
-    async renameTable(): Promise<void> {
-        throw new YdbNotImplementedError("renameTable")
+    async renameTable(target: Table | string, newName: string): Promise<void> {
+        this.assertDdl()
+        const table = await this.schemaTable(target)
+        const changed = table.clone()
+        const parsed = this.driver.parseTableName(table)
+        changed.name = newName.includes("/")
+            ? newName
+            : this.driver.buildTableName(newName, parsed.schema)
+        changed.schema = undefined
+        await this.executeQueries(
+            new Query(
+                `ALTER TABLE ${this.escapeSchemaPath(table)} RENAME TO ${this.escapeSchemaPath(changed)}`,
+            ),
+            new Query(
+                `ALTER TABLE ${this.escapeSchemaPath(changed)} RENAME TO ${this.escapeSchemaPath(table)}`,
+            ),
+        )
+        this.replaceCachedTable(table, changed)
     }
 
     async changeTableComment(): Promise<void> {
         throw new YdbNotImplementedError("changeTableComment")
     }
 
-    async addColumn(): Promise<void> {
-        throw new YdbNotImplementedError("addColumn")
+    async addColumn(
+        target: Table | string,
+        column: TableColumn,
+    ): Promise<void> {
+        this.assertDdl()
+        validateYdbColumn(this.driver, column, true)
+        if (column.isUnique)
+            throw new YdbNotImplementedError(
+                "unique indexes on existing tables",
+            )
+        const table = await this.schemaTable(target)
+        await this.executeQueries(
+            new Query(
+                `ALTER TABLE ${this.escapeSchemaPath(table)} ADD COLUMN ${this.columnSql(column)}`,
+            ),
+            new Query(
+                `ALTER TABLE ${this.escapeSchemaPath(table)} DROP COLUMN ${this.driver.escape(column.name)}`,
+            ),
+        )
+        const changed = table.clone()
+        changed.addColumn(column)
+        this.replaceCachedTable(table, changed)
     }
 
-    async addColumns(): Promise<void> {
-        throw new YdbNotImplementedError("addColumns")
+    async addColumns(
+        target: Table | string,
+        columns: TableColumn[],
+    ): Promise<void> {
+        for (const column of columns) {
+            validateYdbColumn(this.driver, column, true)
+            if (column.isUnique)
+                throw new YdbNotImplementedError(
+                    "unique indexes on existing tables",
+                )
+        }
+        for (const column of columns) await this.addColumn(target, column)
     }
 
     async renameColumn(): Promise<void> {
-        throw new YdbNotImplementedError("renameColumn")
+        throw new TypeORMError(
+            "YDB: renaming columns is not supported; use an explicit data migration",
+        )
     }
 
     async changeColumn(): Promise<void> {
-        throw new YdbNotImplementedError("changeColumn")
+        throw new TypeORMError(
+            "YDB: changing existing columns is not supported; use an explicit data migration",
+        )
     }
 
     async changeColumns(): Promise<void> {
-        throw new YdbNotImplementedError("changeColumns")
+        throw new TypeORMError(
+            "YDB: changing existing columns is not supported; use an explicit data migration",
+        )
     }
 
-    async dropColumn(): Promise<void> {
-        throw new YdbNotImplementedError("dropColumn")
+    async dropColumn(
+        target: Table | string,
+        columnOrName: TableColumn | string,
+    ): Promise<void> {
+        this.assertDdl()
+        const table = await this.schemaTable(target)
+        const column = table.findColumnByName(
+            typeof columnOrName === "string" ? columnOrName : columnOrName.name,
+        )
+        if (!column) throw new TypeORMError("YDB: column does not exist")
+        if (column.isPrimary)
+            throw new YdbNotImplementedError("dropping primary key columns")
+        const indices = table.indices.filter((index) =>
+            index.columnNames.includes(column.name),
+        )
+        const up = indices.map((index) => this.dropIndexSql(table, index))
+        up.push(
+            new Query(
+                `ALTER TABLE ${this.escapeSchemaPath(table)} DROP COLUMN ${this.driver.escape(column.name)}`,
+            ),
+        )
+        const down = [
+            new Query(
+                `ALTER TABLE ${this.escapeSchemaPath(table)} ADD COLUMN ${this.columnSql(column)}`,
+            ),
+        ]
+        // Unique indexes cannot be recreated on existing tables. Do not emit a
+        // fictitious reversible migration for that operation.
+        if (this.sqlMemoryMode && indices.some((index) => index.isUnique))
+            throw new TypeORMError(
+                "YDB: cannot generate reverse DDL for dropping a column with a unique index",
+            )
+        down.push(
+            ...indices
+                .filter((index) => !index.isUnique)
+                .map((index) => this.addIndexSql(table, index)),
+        )
+        await this.executeQueries(up, down)
+        const changed = table.clone()
+        changed.removeColumn(column)
+        changed.indices = changed.indices.filter(
+            (index) => !index.columnNames.includes(column.name),
+        )
+        this.replaceCachedTable(table, changed)
     }
 
-    async dropColumns(): Promise<void> {
-        throw new YdbNotImplementedError("dropColumns")
+    async dropColumns(
+        target: Table | string,
+        columns: TableColumn[],
+    ): Promise<void> {
+        for (const column of columns) await this.dropColumn(target, column)
     }
 
     async createPrimaryKey(): Promise<void> {
@@ -476,20 +680,71 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
         throw new YdbNotImplementedError("dropForeignKeys")
     }
 
-    async createIndex(): Promise<void> {
-        throw new YdbNotImplementedError("createIndex")
+    async createIndex(
+        target: Table | string,
+        index: TableIndex,
+    ): Promise<void> {
+        this.assertDdl()
+        validateYdbIndex(index, false)
+        const table = await this.schemaTable(target)
+        if (index.columnNames.some((column) => !table.findColumnByName(column)))
+            throw new TypeORMError("YDB: index references an unknown column")
+        index.name ??= this.dataSource.namingStrategy.indexName(
+            table,
+            index.columnNames,
+        )
+        await this.executeQueries(
+            this.addIndexSql(table, index),
+            this.dropIndexSql(table, index),
+        )
+        const changed = table.clone()
+        changed.addIndex(index)
+        this.replaceCachedTable(table, changed)
     }
 
-    async createIndices(): Promise<void> {
-        throw new YdbNotImplementedError("createIndices")
+    async createIndices(
+        target: Table | string,
+        indices: TableIndex[],
+    ): Promise<void> {
+        for (const index of indices) validateYdbIndex(index, false)
+        for (const index of indices) await this.createIndex(target, index)
     }
 
-    async dropIndex(): Promise<void> {
-        throw new YdbNotImplementedError("dropIndex")
+    async dropIndex(
+        target: Table | string,
+        indexOrName: TableIndex | string,
+    ): Promise<void> {
+        this.assertDdl()
+        const table = await this.schemaTable(target)
+        const index = table.indices.find(
+            (candidate) =>
+                candidate.name ===
+                (typeof indexOrName === "string"
+                    ? indexOrName
+                    : indexOrName.name),
+        )
+        if (!index) throw new TypeORMError("YDB: index does not exist")
+        await this.executeQueries(
+            this.dropIndexSql(table, index),
+            index.isUnique ? [] : this.addIndexSql(table, index),
+        )
+        const changed = table.clone()
+        changed.removeIndex(index)
+        for (const column of changed.columns)
+            column.isUnique = changed.indices.some(
+                (index) =>
+                    index.isUnique &&
+                    index.columnNames.length === 1 &&
+                    index.columnNames[0] === column.name,
+            )
+        this.replaceCachedTable(table, changed)
     }
 
-    async dropIndices(): Promise<void> {
-        throw new YdbNotImplementedError("dropIndices")
+    async dropIndices(
+        target: Table | string,
+        indices: TableIndex[],
+    ): Promise<void> {
+        for (const index of indices) await this.dropIndex(target, index)
     }
 
     async clearTable(): Promise<void> {
@@ -673,11 +928,182 @@ export class YdbQueryRunner extends BaseQueryRunner implements QueryRunner {
             .join("; ")
     }
 
-    protected async loadTables(): Promise<Table[]> {
-        throw new YdbNotImplementedError("loadTables")
+    protected async loadTables(names?: string[]): Promise<Table[]> {
+        await this.connect()
+        return new YdbSchemaReader(this.driver).tables(names)
     }
 
-    protected async loadViews(): Promise<View[]> {
-        throw new YdbNotImplementedError("loadViews")
+    protected async loadViews(names?: string[]): Promise<View[]> {
+        await this.connect()
+        const reader = new YdbSchemaReader(this.driver)
+        const entries = (await reader.entries(names)).filter(
+            (entry) => entry.type === this.driver.ydbScheme.Entry_Type.VIEW,
+        )
+        if (!entries.length) return []
+        const metadataTable = this.getTypeormMetadataTableName()
+        const definitions = (await this.hasTable(metadataTable))
+            ? await this.query(
+                  `SELECT name, value FROM ${this.driver.escape(metadataTable)} WHERE type = $p0`,
+                  [MetadataTableType.VIEW],
+              )
+            : []
+        return entries.map(
+            (entry) =>
+                new View({
+                    name: entry.name,
+                    expression: definitions.find(
+                        (row: any) => reader.relative(row.name) === entry.name,
+                    )?.value,
+                }),
+        )
+    }
+
+    private assertDdl(): void {
+        if (this.isReleased) throw new QueryRunnerAlreadyReleasedError()
+        if (this.isTransactionActive)
+            throw new TypeORMError("YDB: DDL cannot run inside a transaction")
+    }
+
+    private async schemaTable(target: Table | string): Promise<Table> {
+        const path = new YdbSchemaReader(this.driver).relative(
+            this.getTablePath(target),
+        )
+        const cached = this.loadedTables.find(
+            (table) =>
+                new YdbSchemaReader(this.driver).relative(
+                    this.getTablePath(table),
+                ) === path,
+        )
+        if (cached) return cached
+        if (target instanceof Table) {
+            this.loadedTables.push(target)
+            return target
+        }
+        return this.getCachedTable(path)
+    }
+
+    private escapeSchemaPath(target: Table | View | string): string {
+        return this.driver.escape(
+            new YdbSchemaReader(this.driver).relative(
+                this.getTablePath(target),
+            ),
+        )
+    }
+
+    private columnSql(column: TableColumn): string {
+        let type = this.driver.createFullType(column)
+        if (column.isGenerated && column.generationStrategy === "increment") {
+            type = (
+                {
+                    Int16: "SmallSerial",
+                    Int32: "Serial",
+                    Int64: "BigSerial",
+                } as Record<string, string>
+            )[this.driver.normalizeType(column)]
+        }
+        return `${this.driver.escape(column.name)} ${type}${column.isNullable ? "" : " NOT NULL"}${column.default == null ? "" : ` DEFAULT ${column.default}`}`
+    }
+
+    private ensureIndexNames(table: Table): void {
+        for (const unique of table.uniques) {
+            if (
+                !table.indices.some(
+                    (index) =>
+                        index.isUnique &&
+                        index.columnNames.join("\0") ===
+                            unique.columnNames.join("\0"),
+                )
+            )
+                table.indices.push(
+                    new TableIndex({
+                        name: unique.name,
+                        columnNames: unique.columnNames,
+                        isUnique: true,
+                    }),
+                )
+        }
+        for (const column of table.columns.filter(
+            (column) => column.isUnique,
+        )) {
+            if (
+                !table.indices.some(
+                    (index) =>
+                        index.isUnique &&
+                        index.columnNames.length === 1 &&
+                        index.columnNames[0] === column.name,
+                )
+            )
+                table.indices.push(
+                    new TableIndex({
+                        columnNames: [column.name],
+                        isUnique: true,
+                    }),
+                )
+        }
+        for (const index of table.indices)
+            index.name ??= this.dataSource.namingStrategy.indexName(
+                table,
+                index.columnNames,
+            )
+    }
+
+    private indexSql(index: TableIndex): string {
+        return `INDEX ${this.driver.escape(index.name!)} GLOBAL ${index.isUnique ? "UNIQUE " : ""}SYNC ON (${index.columnNames.map((name) => this.driver.escape(name)).join(", ")})`
+    }
+
+    private createTableSql(table: Table, ifNotExist = false): Query {
+        this.ensureIndexNames(table)
+        const definitions = table.columns.map((column) =>
+            this.columnSql(column),
+        )
+        definitions.push(
+            `PRIMARY KEY (${table.primaryColumns.map((column) => this.driver.escape(column.name)).join(", ")})`,
+        )
+        definitions.push(...table.indices.map((index) => this.indexSql(index)))
+        return new Query(
+            `CREATE TABLE ${ifNotExist ? "IF NOT EXISTS " : ""}${this.escapeSchemaPath(table)} (${definitions.join(", ")})`,
+        )
+    }
+
+    private addIndexSql(table: Table, index: TableIndex): Query {
+        return new Query(
+            `ALTER TABLE ${this.escapeSchemaPath(table)} ADD ${this.indexSql(index)}`,
+        )
+    }
+
+    private dropIndexSql(table: Table, index: TableIndex): Query {
+        return new Query(
+            `ALTER TABLE ${this.escapeSchemaPath(table)} DROP INDEX ${this.driver.escape(index.name!)}`,
+        )
+    }
+
+    private viewExpression(view: View): string {
+        if (!view.expression)
+            throw new TypeORMError(
+                "YDB: view definition is unavailable; provide its expression explicitly",
+            )
+        if (typeof view.expression === "string") return view.expression.trim()
+        const query = view.expression(this.dataSource)
+        if (Object.keys(query.getParameters()).length)
+            throw new TypeORMError(
+                "YDB: view definitions cannot contain query parameters",
+            )
+        return query.getQuery().trim()
+    }
+
+    private viewMetadata(view: View, remove: boolean): Query {
+        const options = {
+            type: MetadataTableType.VIEW,
+            name: new YdbSchemaReader(this.driver).relative(
+                this.getTablePath(view),
+            ),
+            value: remove ? undefined : this.viewExpression(view),
+        }
+        return remove
+            ? this.deleteTypeormMetadataSql(options)
+            : new Query(
+                  `INSERT INTO ${this.driver.escape(this.getTypeormMetadataTableName())} (\`type\`, \`name\`, \`value\`) VALUES ($p0, $p1, $p2)`,
+                  [options.type, options.name, options.value],
+              )
     }
 }

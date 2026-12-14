@@ -10,6 +10,7 @@ import type { TableIndexTypes } from "../schema-builder/options/TableIndexTypes"
 import type { SchemaBuilder } from "../schema-builder/SchemaBuilder"
 import type { Table } from "../schema-builder/table/Table"
 import type { TableColumn } from "../schema-builder/table/TableColumn"
+import type { TableColumnOptions } from "../schema-builder/options/TableColumnOptions"
 import type { TableForeignKey } from "../schema-builder/table/TableForeignKey"
 import type { TableIndex } from "../schema-builder/table/TableIndex"
 import type { View } from "../schema-builder/view/View"
@@ -280,6 +281,15 @@ export interface Driver {
         tableColumns: TableColumn[],
         columnMetadatas: ColumnMetadata[],
     ): ColumnMetadata[]
+
+    /** Whether schema synchronization may wrap DDL in a transaction. */
+    supportsTransactionalDdl?: boolean
+
+    /** Driver-specific schema options, distinct from defaults used in DML. */
+    getSchemaColumnOptions?(column: ColumnMetadata): Partial<TableColumnOptions>
+
+    /** Validate the entire synchronization before executing destructive DDL. */
+    validateSchemaSync?(tables: Table[], views: View[]): void
 
     /**
      * Returns true if driver supports RETURNING / OUTPUT statement.

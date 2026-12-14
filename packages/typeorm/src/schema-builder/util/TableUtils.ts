@@ -35,6 +35,7 @@ export class TableUtils {
             primaryKeyConstraintName: columnMetadata.primaryKeyConstraintName,
             spatialFeatureType: columnMetadata.spatialFeatureType,
             srid: columnMetadata.srid,
+            ...driver.getSchemaColumnOptions?.(columnMetadata),
         }
     }
 }
